@@ -12,19 +12,23 @@ const { TikTokLiveConnection, WebcastEvent, ControlEvent, SignConfig } = require
 const { gerarResposta, falaAbertura, temConteudoBloqueado, IDIOMA } = require('./brain');
 const { gerarAudio, VOZ } = require('./tts');
 
-const VERSAO_SERVIDOR = '1.5';
+const VERSAO_SERVIDOR = '1.6';
 const PORT = process.env.PORT || 3000;
 const MAX_CLIENTS = 20;           // limite de jogos conectados ao mesmo tempo
 const MAX_USERNAME_LEN = 30;
-// Limites anti-automação mecânica (diretrizes de LIVE do TikTok): a live é
-// do criador presente e interagindo; o Mano Léo entra na conversa sem
-// falar sem parar, sem responder a tudo e sem repetir chamada em loop.
-const MAX_FILA_FALAS = 3;           // falas esperando; excesso é descartado
-const INTERVALO_MIN_FALA_MS = 4000; // respiro mínimo entre uma fala e outra
+// v1.6 (pedido do João): ler TODOS os comentários, sem repetir e sem demora.
+// Sem teto por minuto, sem amostragem e sem respiro que pula comentário:
+// todo comentário válido entra na fila e é respondido na ordem. A fila é
+// grande e o áudio das próximas falas é gerado em paralelo (prefetch)
+// enquanto a atual toca no aplicativo. Comentário nunca é descartado;
+// se a fila crescer, as respostas ficam mais curtas e a voz acelera um
+// pouco, em vez de pular gente. Só boas-vindas/curtida/chamada (prioridade
+// baixa) podem sair da fila se ela lotar de comentários.
+const MAX_FILA_FALAS = 300;         // fila grande; comentário nunca é descartado
+const INTERVALO_MIN_FALA_MS = 120;  // só o respiro para enviar a próxima fala
 const LIVE_PARADA_MS = 180000;      // 3 min sem atividade para pensar em chamada
 const INTERVALO_MIN_CHAMADA_MS = 240000; // no mínimo 4 min entre chamadas
-const MAX_RESPOSTAS_COMENTARIO_MIN = 8;  // teto de respostas a comentários/min
-const INTERVALO_MIN_COMENTARIO_MS = 5000; // respiro entre respostas a comentários
+const JANELA_DEDUP_COMENTARIO_MS = 45000; // mesmo comentário de novo em 45s = duplicado
 const COOLDOWN_CURTIDA_MS = 120000; // agradecer curtidas no máximo a cada 2 min
 const COOLDOWN_ENTRADA_MS = 25000;  // boas-vindas no máximo a cada 25s (live pequena percebe)
 const JANELA_AGRUPAR_ENTRADA_MS = 5000; // espera 5s juntando quem entra junto p/ cumprimentar de uma vez
@@ -285,8 +289,8 @@ wss.on('connection', (ws) => {
   let likesDesdeUltimaFala = 0;
   let entradasDesdeUltimaFala = 0;
   let ultimaChamada = 0;
-  let ultimaRespostaComentario = 0;
-  let respostasComentario = []; // horários das respostas a comentários (amostragem)
+  const comentariosVistos = new Map(); // chave -> horário (deduplicação)
+  let ultimaFalaRespeito = 0;
   let ultimaFalaCurtida = 0;
   let ultimaFalaEntrada = 0;
   let nomesBoasVindas = [];    // quem entrou e ainda nao foi cumprimentado
@@ -304,34 +308,56 @@ wss.on('connection', (ws) => {
   let verificacoesFechada = 0; // deteccao disse fechada N vezes seguidas
   let ultimoUsername = '';
 
-  // ----- Fila de falas: uma de cada vez, sem atropelar -----
+  // ----- Fila de falas: todos os comentários, sem descartar, sem demora -----
+  // O áudio começa a ser gerado assim que a fala entra na fila (prefetch em
+  // paralelo, com limite de concorrência no tts.js), e a fala é enviada ao
+  // aplicativo assim que o áudio fica pronto — sem esperar a fala anterior
+  // terminar de tocar. Quem enfileira a reprodução é o aplicativo, uma de
+  // cada vez, então não atropela e não sobra espera morta entre falas.
   const filaFalas = [];
-  let falando = false;
-  let falaTimer = null;
+  let enviandoFala = false;
+
+  function ritmoPorFila() {
+    // Fila crescendo = voz um pouco mais rápida e respostas mais curtas,
+    // para acompanhar o chat sem pular ninguém.
+    if (filaFalas.length >= 10) return 1.38;
+    if (filaFalas.length >= 5) return 1.28;
+    if (filaFalas.length >= 2) return 1.18;
+    return undefined; // ritmo padrão do tts.js
+  }
 
   function enfileirarFala(fala, user, prioridade) {
     if (!fala || !fala.texto) return;
     const nivel = prioridade === true ? 3 : (Number(prioridade) || 1);
     const item = { texto: fala.texto, motivo: fala.motivo, user: user || '', nivel };
-    // Comentario passa na frente de entrada/curtida/chamada; presente e
-    // abertura passam na frente de tudo. Dentro do mesmo nivel, ordem de chegada.
+    // Prefetch: gera o áudio já, em paralelo com o que está tocando.
+    item.audioPromise = gerarAudio(item.texto, { ritmo: ritmoPorFila() })
+      .catch(() => null);
+    // Presente/abertura na frente; comentário na frente de boas-vindas,
+    // curtida e chamada. Dentro do mesmo nível, ordem de chegada.
     let pos = filaFalas.findIndex((f) => f.nivel < nivel);
     if (pos === -1) filaFalas.push(item); else filaFalas.splice(pos, 0, item);
-    while (filaFalas.length > MAX_FILA_FALAS) filaFalas.pop(); // descarta o excesso
+    // Fila lotada: só sai fala de prioridade baixa (boas-vindas/curtida/
+    // chamada). Comentário e presente nunca são descartados.
+    while (filaFalas.length > MAX_FILA_FALAS) {
+      const idxBaixa = filaFalas.map((f, i) => [f, i]).reverse()
+        .find(([f]) => f.nivel < 2);
+      if (!idxBaixa) break; // só comentários/presentes: deixa passar do teto
+      filaFalas.splice(idxBaixa[1], 1);
+    }
     processarFila();
   }
 
   async function processarFila() {
-    if (falando || filaFalas.length === 0 || closed) return;
+    if (enviandoFala || filaFalas.length === 0 || closed) return;
     const item = filaFalas.shift();
-    falando = true;
-    // Voz neural brasileira gerada no servidor (MP3). Se o serviço de voz
-    // falhar, a fala vai só com texto e o jogo usa legenda/voz reserva.
-    let audio = await gerarAudio(item.texto);
-    if (!audio) audio = await gerarAudio(item.texto); // uma segunda chance p/ voz
-    if (closed) { falando = false; return; }
+    enviandoFala = true;
+    let audio = await item.audioPromise;
+    if (!audio && filaFalas.length < 3) audio = await gerarAudio(item.texto).catch(() => null);
+    if (closed) { enviandoFala = false; return; }
     const evento = {
       type: 'fala', texto: item.texto, motivo: item.motivo, user: item.user, idioma: IDIOMA,
+      filaRestante: filaFalas.length,
     };
     if (audio) {
       evento.audioBase64 = audio.audioBase64;
@@ -340,31 +366,56 @@ wss.on('connection', (ws) => {
       evento.voz = audio.voz;
     }
     send(ws, evento);
-    log(`Mano Léo falou (${item.motivo}${audio ? ', com voz neural' : ', só texto'}): ${item.texto}`);
-    // Duração real do áudio (ou estimativa pelo texto) mais um respiro
-    // mínimo para não parecer automação falando sem parar.
-    const duracaoFala = audio ? audio.duracaoMs
-      : Math.min(8000, Math.max(2000, item.texto.length * 70));
-    falaTimer = setTimeout(() => { falando = false; processarFila(); },
-      duracaoFala + INTERVALO_MIN_FALA_MS);
+    log(`Mano Léo falou (${item.motivo}${audio ? ', com voz neural' : ', só texto'}; fila: ${filaFalas.length}): ${item.texto}`);
+    // Não espera a fala tocar: manda a próxima assim que o áudio dela
+    // estiver pronto. O aplicativo toca uma de cada vez, sem atropelar.
+    setTimeout(() => { enviandoFala = false; processarFila(); }, INTERVALO_MIN_FALA_MS);
+  }
+
+  // Deduplicação: o mesmo comentário pode chegar duas vezes (rota Euler +
+  // reserva, reconexão reentregando eventos). Identidade = ID do evento
+  // quando houver; senão usuário + texto normalizado numa janela de 45s.
+  // Pessoas diferentes dizendo a mesma coisa NÃO são deduplicadas, e a
+  // mesma pessoa repetindo depois da janela é respondida de novo.
+  function comentarioDuplicado(evento) {
+    const agora = Date.now();
+    for (const [k, t] of comentariosVistos) {
+      if (agora - t > JANELA_DEDUP_COMENTARIO_MS) comentariosVistos.delete(k);
+    }
+    const textoNorm = String(evento.text || '').toLowerCase().trim()
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ');
+    const chave = evento.eventId
+      ? 'id:' + evento.eventId
+      : 'ut:' + String(evento.user || evento.nickname || '').toLowerCase() + '|' + textoNorm;
+    if (comentariosVistos.has(chave)) return true;
+    comentariosVistos.set(chave, agora);
+    if (comentariosVistos.size > 2000) {
+      const maisAntiga = comentariosVistos.keys().next().value;
+      comentariosVistos.delete(maisAntiga);
+    }
+    return false;
   }
 
   function reagir(evento, prioridade) {
     ultimaAtividade = Date.now();
     if (evento.type === 'comment') {
-      // Amostragem: em live movimentada, não responde a todo comentário.
-      const agora = Date.now();
-      respostasComentario = respostasComentario.filter((t) => agora - t < 60000);
-      if (agora - ultimaRespostaComentario < INTERVALO_MIN_COMENTARIO_MS) return;
-      if (respostasComentario.length >= MAX_RESPOSTAS_COMENTARIO_MIN) return;
-      if (filaFalas.length >= MAX_FILA_FALAS) return;
-      const fala = gerarResposta(evento);
+      // TODOS os comentários válidos são respondidos, na ordem, sem teto
+      // por minuto e sem amostragem. Com fila grande, a resposta encurta.
+      const fala = gerarResposta(evento, { curta: filaFalas.length >= 2 });
       if (!fala) return;
-      ultimaRespostaComentario = agora;
-      respostasComentario.push(agora);
+      if (fala.motivo === 'respeito') {
+        // Pedido de respeito no máximo 1x/min, para não virar spam.
+        if (Date.now() - ultimaFalaRespeito < 60000) return;
+        ultimaFalaRespeito = Date.now();
+        enfileirarFala(fala, evento.user, 1);
+        return;
+      }
       enfileirarFala(fala, evento.user, 2);
       return;
     }
+    // Boas-vindas/curtida/chamada não competem com comentário: se a fila
+    // já tem comentários esperando, elas esperam a próxima oportunidade.
+    if (prioridade !== true && filaFalas.some((f) => f.nivel >= 2)) return;
     const fala = gerarResposta(evento);
     if (fala) enfileirarFala(fala, evento.user, prioridade);
   }
@@ -377,7 +428,7 @@ wss.on('connection', (ws) => {
     // nunca em loop: exige live parada e intervalo mínimo desde a última.
     if (agora - ultimaAtividade >= LIVE_PARADA_MS &&
         agora - ultimaChamada >= INTERVALO_MIN_CHAMADA_MS &&
-        filaFalas.length === 0 && !falando) {
+        filaFalas.length === 0 && !enviandoFala) {
       ultimaChamada = agora;
       reagir({ type: 'chamada' }, false);
     }
@@ -441,6 +492,10 @@ wss.on('connection', (ws) => {
   // ----- Eventos da live (vale para as duas rotas de leitura) -----
   function tratarEventoLive(evento) {
     if (evento.type === 'comment') {
+      if (comentarioDuplicado(evento)) {
+        log('Comentário duplicado ignorado (mesmo evento entregue de novo).');
+        return;
+      }
       comentariosLidos += 1;
       evento.comentariosLidos = comentariosLidos;
       if (!temConteudoBloqueado(evento.text)) send(ws, evento);
@@ -613,6 +668,7 @@ wss.on('connection', (ws) => {
     const quem = usuarioDoEvento(d);
     if (tipo === 'WebcastChatMessage') {
       tratarEventoLive({ type: 'comment', user: quem.user, nickname: quem.nickname,
+        eventId: String(d.msgId || d.messageId || (d.common && d.common.msgId) || d.id || ''),
         text: String(d.comment || d.text || d.content || '') });
     } else if (tipo === 'WebcastGiftMessage') {
       const g = d.giftDetails || d.gift || {};
@@ -732,17 +788,15 @@ wss.on('connection', (ws) => {
     live = new TikTokLiveConnection(username, opcoes);
 
     live.on(WebcastEvent.CHAT, (d) => {
-      const evento = {
+      // Mesmo caminho da rota Euler: deduplicação e contador únicos, para
+      // o mesmo comentário nunca ser respondido duas vezes.
+      tratarEventoLive({
         type: 'comment',
         user: d.user?.uniqueId || '',
         nickname: d.user?.nickname || '',
+        eventId: String(d.msgId || (d.common && d.common.msgId) || ''),
         text: d.comment || '',
-      };
-      // Comentário bloqueado (ofensa, ódio, sexual, link, dado pessoal,
-      // spam) não é repassado ao jogo para não aparecer/ser lido na live;
-      // o cérebro só pode responder com pedido genérico de respeito.
-      if (!temConteudoBloqueado(evento.text)) send(ws, evento);
-      reagir(evento, false);
+      });
     });
 
     live.on(WebcastEvent.GIFT, (d) => {
@@ -971,8 +1025,7 @@ wss.on('connection', (ws) => {
         text: String(msg.text || 'oi').slice(0, 200),
         simulado: true,
       };
-      if (!temConteudoBloqueado(evento.text)) send(ws, evento);
-      reagir(evento, false);
+      tratarEventoLive(evento);
     } else if (msg.type === 'ouvir_exemplo') {
       // Teste da voz nova sem live: uma fala de exemplo do Mano Léo.
       enfileirarFala({
@@ -1007,8 +1060,7 @@ wss.on('connection', (ws) => {
     closed = true;
     clearInterval(chamadaTimer);
     clearInterval(vigiaChatTimer);
-    if (falaTimer) clearTimeout(falaTimer);
-    stopLive();
+        stopLive();
     log('Um jogo desconectou do servidor.');
   });
 
@@ -1016,8 +1068,7 @@ wss.on('connection', (ws) => {
     closed = true;
     clearInterval(chamadaTimer);
     clearInterval(vigiaChatTimer);
-    if (falaTimer) clearTimeout(falaTimer);
-    stopLive();
+        stopLive();
   });
 });
 

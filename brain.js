@@ -101,15 +101,29 @@ function limparNome(nome) {
   return limpo;
 }
 
-// Escolhe sem repetir a mesma frase duas vezes seguidas na mesma categoria,
-// para a fala não parecer automação mecânica em loop.
-const ultimaEscolha = {};
-function escolher(categoria, lista) {
-  if (lista.length === 1) return lista[0];
-  let i;
-  do { i = Math.floor(Math.random() * lista.length); } while (i === ultimaEscolha[categoria]);
-  ultimaEscolha[categoria] = i;
+// Escolhe sem repetir frase recente: guarda as últimas escolhas de cada
+// categoria (e das respostas a comentários em geral) para ele nunca ficar
+// repetindo a mesma resposta — reclamação direta do João na live.
+const escolhasRecentes = {};   // categoria -> [índices recentes]
+const frasesRecentes = [];     // textos finais recentes (todas as categorias)
+function escolher(categoria, lista, nome, presente) {
+  const recentes = escolhasRecentes[categoria] || [];
+  let candidatos = lista.map((_, i) => i)
+    .filter((i) => !recentes.includes(i))
+    .filter((i) => !frasesRecentes.includes(preencher(lista[i], nome || '', presente)));
+  if (candidatos.length === 0) {
+    candidatos = lista.map((_, i) => i).filter((i) => i !== recentes[recentes.length - 1]);
+    if (candidatos.length === 0) candidatos = [0];
+  }
+  const i = candidatos[Math.floor(Math.random() * candidatos.length)];
+  recentes.push(i);
+  while (recentes.length > Math.min(6, lista.length - 1)) recentes.shift();
+  escolhasRecentes[categoria] = recentes;
   return lista[i];
+}
+function registrarFrase(texto) {
+  frasesRecentes.push(texto);
+  while (frasesRecentes.length > 12) frasesRecentes.shift();
 }
 
 // Todas as falas em português brasileiro coloquial de malandro:
@@ -120,7 +134,9 @@ const FALAS = {
     'E aí, {nome}! Chegou chegando, hein? Cola mais que a resenha tá boa!',
     'Salve, salve, {nome}! Que bom te ver por aqui, meu parceiro. Como é que tá seu dia?',
     'Fala comigo, {nome}! Aqui é o Mano Léo, direto da quebrada pra sua tela, tá ligado?',
-    'Opa, {nome} na área! Conta aí, você tá assistindo de onde?'
+    'Opa, {nome} na área! Conta aí, você tá assistindo de onde?',
+    'E aí, {nome}! Chegou na hora boa, a resenha tá pegando!',
+    'Salve, {nome}! Senta aí e conta como tá seu dia!'
   ],
   pergunta: [
     'Boa pergunta, {nome}! Pra mim o segredo é confiar no processo e seguir firme, sem desanimar.',
@@ -148,7 +164,11 @@ const FALAS = {
     '{nome}, seu comentário chegou aqui, hein? Tamo junto na resenha!',
     'Aí, {nome}! Curti sua participação. E aí, como é que tá por aí?',
     'Salve, {nome}! O Mano Léo tá de olho no chat, tá ligado?',
-    '{nome}, valeu por tá aqui trocando ideia com a gente!'
+    '{nome}, valeu por tá aqui trocando ideia com a gente!',
+    'Boa, {nome}! Comentário assim anima a live, continua!',
+    '{nome}, fala mais aí que o Mano Léo tá ouvindo!',
+    'Aí sim, {nome}! É assim que a resenha anda!',
+    '{nome}, você sempre chega com comentário bom, hein?'
   ],
   // Agradecimento de presente: uma vez por presente, sem pedir mais nada.
   presente: [
@@ -192,6 +212,68 @@ const FALAS = {
     'Me conta aí: o que vocês mais curtem ver numa live?',
     'Fala comigo, família! Alguém tem uma história boa pra contar hoje?'
   ],
+  // Respostas curtas (fila grande): todo comentário é respondido, só que
+  // em frase rápida, para acompanhar o chat sem pular ninguém.
+  curta_saudacao: [
+    'Salve, {nome}! Chegou chegando!',
+    'E aí, {nome}! Cola com a gente!',
+    'Fala, {nome}! Bom te ver aqui!',
+    'Opa, {nome} na área! Tamo junto!',
+    'Salve salve, {nome}! Chega mais!',
+    'E aí, {nome}, firmeza? Cola aí!',
+    'Fala comigo, {nome}! Bem-vindo!',
+    'Opa, {nome}! Que bom que chegou!',
+    'Salve, {nome}! A casa é sua!',
+    'E aí, {nome}! Bora pra resenha!'
+  ],
+  curta_pergunta: [
+    'Boa, {nome}! Conta mais aí!',
+    '{nome}, pergunta boa! E aí, chat?',
+    'Aí você me pegou, {nome}! Desenrola aí!',
+    'Boa pergunta, {nome}! Fala mais!',
+    '{nome}, boa! Quero ouvir mais!',
+    'Conta aí, {nome}, desenrola essa!',
+    'Boa, {nome}! E você, acha o quê?'
+  ],
+  curta_risada: [
+    'Kkkk, {nome}, você é resenha!',
+    'Aí sim, {nome}! Tô rindo junto!',
+    '{nome}, essa foi boa demais!',
+    'Kkkk, {nome}, para que eu não aguento!',
+    'Aí, {nome}, resenha pura!',
+    '{nome}, você me quebra, pô!'
+  ],
+  curta_elogio: [
+    'Valeu, {nome}! Você é dos meus!',
+    'Obrigado, {nome}! Tamo junto!',
+    '{nome}, valeu pela moral!',
+    'Aí sim, {nome}! Obrigado!',
+    '{nome}, você é brabo, valeu!',
+    'Valeu demais, {nome}! De coração!'
+  ],
+  curta_flamengo: [
+    'Mengão, {nome}! É o Mais Querido!',
+    'Vermelho e preto, {nome}! Bora!',
+    '{nome}, Flamengo é Flamengo, pô!',
+    'Bora, Mengão! Fala, {nome}!',
+    '{nome}, aqui é rubro-negro!',
+    'É o Mengo, {nome}! Tamo junto!'
+  ],
+  curta_generico: [
+    'Fala, {nome}! Te ouvi, tamo junto!',
+    '{nome}, comentário recebido, valeu!',
+    'Aí, {nome}! Curti, continua aí!',
+    'Salve, {nome}! Tô de olho no chat!',
+    '{nome}, valeu por comentar!',
+    'Isso aí, {nome}! Fala mais aí!',
+    'Boa, {nome}! Tamo junto na resenha!',
+    '{nome}, chegou aqui, hein? Valeu!',
+    'Fala, {nome}! Boa participação!',
+    '{nome}, é isso aí, continua!',
+    'Aí, {nome}! Comentário bom!',
+    'Boa, {nome}! A resenha agradece!',
+    '{nome}, te ouvi daqui, valeu!'
+  ],
   ofensa: [
     'Ô, parceiro, segura a onda aí. Aqui é só resenha boa e respeito, fechou?',
     'Aqui a gente se respeita, tá ligado? Bora manter a live na paz!'
@@ -215,7 +297,8 @@ function preencher(modelo, nome, presente) {
 }
 
 // Gera a fala do Mano Léo para um evento. Retorna { texto, motivo } ou null.
-function gerarResposta(evento) {
+function gerarResposta(evento, opcoes) {
+  const curta = !!(opcoes && opcoes.curta);
   const nome = limparNome(evento.nickname || evento.user);
 
   if (evento.type === 'gift') {
@@ -223,13 +306,13 @@ function gerarResposta(evento) {
     const presente = temConteudoBloqueado(presenteBruto) ? 'presente' : presenteBruto;
     const qtd = evento.count > 1 ? ` ${evento.count} vezes` : '';
     return {
-      texto: preencher(escolher('presente', FALAS.presente), nome, presente) + (qtd ? ` E ainda foi${qtd}!` : ''),
+      texto: preencher(escolher('presente', FALAS.presente, nome, presente), nome, presente) + (qtd ? ` E ainda foi${qtd}!` : ''),
       motivo: 'presente'
     };
   }
 
   if (evento.type === 'like') {
-    return { texto: escolher('curtida', FALAS.curtida), motivo: 'curtida' };
+    return { texto: escolher('curtida', FALAS.curtida, nome), motivo: 'curtida' };
   }
 
   if (evento.type === 'join') {
@@ -238,19 +321,19 @@ function gerarResposta(evento) {
     if (nomes.length >= 2) {
       let lista = nomes.slice(0, -1).join(', ') + ' e ' + nomes[nomes.length - 1];
       if (evento.extras) lista += ' e a galera que tá chegando';
-      return { texto: escolher('entrada_grupo', FALAS.entrada_grupo).replaceAll('{nomes}', lista), motivo: 'entrada' };
+      return { texto: escolher('entrada_grupo', FALAS.entrada_grupo, lista).replaceAll('{nomes}', lista), motivo: 'entrada' };
     }
     if (nomes.length === 1) {
-      return { texto: preencher(escolher('entrada', FALAS.entrada), nomes[0]), motivo: 'entrada' };
+      return { texto: preencher(escolher('entrada', FALAS.entrada, nomes[0]), nomes[0]), motivo: 'entrada' };
     }
     if (evento.nickname || evento.user) {
-      return { texto: preencher(escolher('entrada', FALAS.entrada), nome), motivo: 'entrada' };
+      return { texto: preencher(escolher('entrada', FALAS.entrada, nome), nome), motivo: 'entrada' };
     }
-    return { texto: escolher('entrada_generica', FALAS.entrada_generica), motivo: 'entrada' };
+    return { texto: escolher('entrada_generica', FALAS.entrada_generica, nome), motivo: 'entrada' };
   }
 
   if (evento.type === 'chamada') {
-    return { texto: escolher('chamada', FALAS.chamada), motivo: 'chamada' };
+    return { texto: escolher('chamada', FALAS.chamada, nome), motivo: 'chamada' };
   }
 
   if (evento.type === 'comment') {
@@ -262,7 +345,7 @@ function gerarResposta(evento) {
       // um pedido genérico de respeito.
       if (bloqueio === 'link' || bloqueio === 'dado_pessoal' || bloqueio === 'spam') return null;
       if (Math.random() < 0.7) return null;
-      return { texto: escolher('ofensa', FALAS.ofensa), motivo: 'respeito' };
+      return { texto: escolher('ofensa', FALAS.ofensa, nome), motivo: 'respeito' };
     }
     const t = normalizar(textoOriginal);
     let categoria = 'generico';
@@ -271,7 +354,10 @@ function gerarResposta(evento) {
     else if (/kkk|haha|rsrs|engracado|muito bom|ri muito/.test(t)) categoria = 'risada';
     else if (/lindo|bonito|top|brabo|melhor|amo|adoro|parabens|show|demais|fera/.test(t)) categoria = 'elogio';
     else if (textoOriginal.includes('?') || /^(como|quando|onde|quem|qual|por que|porque|quanto|voce|vc)\b/.test(t)) categoria = 'pergunta';
-    return { texto: preencher(escolher(categoria, FALAS[categoria]), nome), motivo: categoria };
+    const lista = curta && FALAS['curta_' + categoria] ? FALAS['curta_' + categoria] : FALAS[categoria];
+    const texto = preencher(escolher((curta ? 'curta_' : '') + categoria, lista, nome), nome);
+    registrarFrase(texto);
+    return { texto, motivo: categoria };
   }
 
   return null;

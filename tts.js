@@ -18,8 +18,22 @@ const RITMO = Number(process.env.MANO_LEO_RITMO) || 1.08;
 const TOM = process.env.MANO_LEO_TOM || '+8%';
 const FORMATO = OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3; // 48 kbps
 const BITRATE = 48000;
-const TIMEOUT_MS = 15000;
-const MAX_CACHE = 100; // frases repetidas não são geradas de novo
+const TIMEOUT_MS = 10000;
+const MAX_CACHE = 300; // frases repetidas não são geradas de novo
+const MAX_PARALELO = 4; // gerações ao mesmo tempo (prefetch da fila)
+let gerandoAgora = 0;
+const esperandoVez = [];   // fila FIFO de quem aguarda vaga de geração
+const emAndamento = new Map(); // chave -> Promise (não gera a mesma frase 2x)
+
+function pegarVaga() {
+  if (gerandoAgora < MAX_PARALELO) { gerandoAgora += 1; return Promise.resolve(); }
+  return new Promise((resolve) => esperandoVez.push(resolve));
+}
+function soltarVaga() {
+  const proximo = esperandoVez.shift();
+  if (proximo) proximo(); // passa a vaga direto, sem diminuir o contador
+  else gerandoAgora -= 1;
+}
 
 const cache = new Map(); // chave -> { audioBase64, duracaoMs }
 
@@ -35,7 +49,7 @@ function criarTts() {
   // variáveis de proxy, conecta direto.
   const proxy = process.env.https_proxy || process.env.HTTPS_PROXY ||
     process.env.http_proxy || process.env.HTTP_PROXY;
-  const opcoes = { connectionTimeoutMs: 10000, synthesisTimeoutMs: TIMEOUT_MS };
+  const opcoes = { connectionTimeoutMs: 6000, synthesisTimeoutMs: TIMEOUT_MS };
   if (proxy) {
     try {
       const { HttpsProxyAgent } = require('https-proxy-agent');
@@ -49,45 +63,58 @@ function criarTts() {
 
 // Gera o áudio da fala. Retorna { audioBase64, audioMime, duracaoMs, voz }
 // ou null se o serviço de voz falhar (o jogo usa legenda/voz reserva).
-async function gerarAudio(texto) {
+// opcoes.ritmo: acelera um pouco quando a fila de comentários cresce.
+// Chamadas simultâneas com a mesma frase compartilham uma geração só, e
+// até MAX_PARALELO frases são geradas em paralelo (prefetch), para a
+// próxima fala já estar pronta quando a atual terminar de tocar.
+async function gerarAudio(texto, opcoes) {
   const limpo = String(texto || '').trim().slice(0, 400);
   if (!limpo) return null;
+  const ritmo = Number(opcoes && opcoes.ritmo) || RITMO;
 
   const chave = crypto.createHash('sha1')
-    .update(`${VOZ}|${RITMO}|${TOM}|${limpo}`).digest('hex');
+    .update(`${VOZ}|${ritmo}|${TOM}|${limpo}`).digest('hex');
   const guardado = cache.get(chave);
   if (guardado) {
     cache.delete(chave);
     cache.set(chave, guardado); // mantém os mais usados
     return guardado;
   }
+  if (emAndamento.has(chave)) return emAndamento.get(chave);
 
-  try {
-    const tts = criarTts();
-    await tts.setMetadata(VOZ, FORMATO);
-    const { audioStream } = tts.toStream(escaparXml(limpo), { rate: RITMO, pitch: TOM });
-    const buffer = await new Promise((resolve, reject) => {
-      const pedacos = [];
-      const timer = setTimeout(() => reject(new Error('tempo esgotado na voz')), TIMEOUT_MS);
-      audioStream.on('data', (d) => pedacos.push(d));
-      audioStream.on('error', (e) => { clearTimeout(timer); reject(e); });
-      audioStream.on('close', () => { clearTimeout(timer); resolve(Buffer.concat(pedacos)); });
-    });
-    if (!buffer || buffer.length < 1000) return null; // áudio vazio/curto demais
-
-    const resultado = {
-      audioBase64: buffer.toString('base64'),
-      audioMime: 'audio/mpeg',
-      duracaoMs: Math.round((buffer.length * 8 * 1000) / BITRATE),
-      voz: VOZ,
-    };
-    cache.set(chave, resultado);
-    while (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value);
-    return resultado;
-  } catch (e) {
-    console.log(`[voz] Não consegui gerar o áudio (${e.message}). A fala vai só com texto.`);
-    return null;
-  }
+  const promessa = (async () => {
+    await pegarVaga();
+    try {
+      const tts = criarTts();
+      await tts.setMetadata(VOZ, FORMATO);
+      const { audioStream } = tts.toStream(escaparXml(limpo), { rate: ritmo, pitch: TOM });
+      const buffer = await new Promise((resolve, reject) => {
+        const pedacos = [];
+        const timer = setTimeout(() => reject(new Error('tempo esgotado na voz')), TIMEOUT_MS);
+        audioStream.on('data', (d) => pedacos.push(d));
+        audioStream.on('error', (e) => { clearTimeout(timer); reject(e); });
+        audioStream.on('close', () => { clearTimeout(timer); resolve(Buffer.concat(pedacos)); });
+      });
+      if (!buffer || buffer.length < 1000) return null; // áudio vazio/curto demais
+      const resultado = {
+        audioBase64: buffer.toString('base64'),
+        audioMime: 'audio/mpeg',
+        duracaoMs: Math.round((buffer.length * 8 * 1000) / BITRATE),
+        voz: VOZ,
+      };
+      cache.set(chave, resultado);
+      while (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value);
+      return resultado;
+    } catch (e) {
+      console.log(`[voz] Não consegui gerar o áudio (${e.message}). A fala vai só com texto.`);
+      return null;
+    } finally {
+      soltarVaga();
+      emAndamento.delete(chave);
+    }
+  })();
+  emAndamento.set(chave, promessa);
+  return promessa;
 }
 
 module.exports = { gerarAudio, VOZ };
