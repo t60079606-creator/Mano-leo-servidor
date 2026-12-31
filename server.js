@@ -12,6 +12,7 @@ const { TikTokLiveConnection, WebcastEvent, ControlEvent, SignConfig } = require
 const { gerarResposta, falaAbertura, temConteudoBloqueado, IDIOMA } = require('./brain');
 const { gerarAudio, VOZ } = require('./tts');
 
+const VERSAO_SERVIDOR = '1.3';
 const PORT = process.env.PORT || 3000;
 const MAX_CLIENTS = 20;           // limite de jogos conectados ao mesmo tempo
 const MAX_USERNAME_LEN = 30;
@@ -48,10 +49,49 @@ const CACHE_DETECCAO_MS = 20000;        // reaproveitar detecção recente do me
 const UA_NAVEGADOR = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 let chaveAssinaturaAtual = '';
+let estadoChaveAtual = 'sem_chave'; // sem_chave | valida | invalida | nao_verificada
+const cacheValidacaoChave = new Map(); // hash -> { estado, em }
+
+// Limpa o que foi colado: tira espaços/quebras (colar pelo celular costuma
+// trazer), aspas e prefixos tipo "x-api-key:" se ele copiar a linha inteira.
+function limparChave(chave) {
+  return String(chave || '')
+    .replace(/^(x-api-key|api[ _-]?key|chave)\s*[:=]\s*/i, '')
+    .replace(/[\s"']/g, '')
+    .slice(0, 200);
+}
+
+// Valida a chave direto no Euler Stream (GET /accounts/me com x-api-key):
+// 200 = válida; 401 "API Key is invalid" = colou errado (ex.: Account ID
+// em vez da chave, ou chave incompleta). Sem isso, chave errada e cota
+// esgotada pareciam o mesmo erro e ele ficava no escuro.
+async function validarChave(chave) {
+  const limpa = limparChave(chave);
+  if (!limpa) return 'sem_chave';
+  const hash = require('crypto').createHash('sha256').update(limpa).digest('hex');
+  const cache = cacheValidacaoChave.get(hash);
+  if (cache && Date.now() - cache.em < 10 * 60 * 1000) return cache.estado;
+  let estado = 'nao_verificada';
+  try {
+    const resp = await fetch('https://api.eulerstream.com/accounts/me', {
+      headers: { 'x-api-key': limpa, 'User-Agent': 'mano-leo-servidor/' + VERSAO_SERVIDOR },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (resp.status === 200) estado = 'valida';
+    else if (resp.status === 401 || resp.status === 403) estado = 'invalida';
+  } catch (e) { /* rede: não condena a chave */ }
+  cacheValidacaoChave.set(hash, { estado, em: Date.now() });
+  return estado;
+}
+
 function aplicarChaveAssinatura(chave) {
-  const limpa = String(chave || '').trim();
-  if (!limpa || limpa === chaveAssinaturaAtual) return;
+  const limpa = limparChave(chave);
+  if (limpa === chaveAssinaturaAtual) return;
   chaveAssinaturaAtual = limpa;
+  if (!limpa) {
+    try { SignConfig.apiKey = undefined; SignConfig.cachedInstances = undefined; } catch (e) {}
+    return;
+  }
   try {
     SignConfig.apiKey = limpa;
     // A biblioteca guarda os clientes de assinatura em cache; sem limpar,
@@ -62,7 +102,13 @@ function aplicarChaveAssinatura(chave) {
     log('Aviso: não consegui aplicar a chave de assinatura: ' + e.message);
   }
 }
-if (CHAVE_ASSINATURA_ENV) aplicarChaveAssinatura(CHAVE_ASSINATURA_ENV);
+const MSG_CHAVE_INVALIDA = '🔑 A chave colada não é válida. Em eulerstream.com, abra ' +
+  'Dashboard → API Keys, copie a chave com o botão de copiar e cole de novo aqui. ' +
+  'Não é o Account ID nem a sua senha.';
+if (CHAVE_ASSINATURA_ENV) {
+  aplicarChaveAssinatura(CHAVE_ASSINATURA_ENV);
+  validarChave(CHAVE_ASSINATURA_ENV).then((e) => { estadoChaveAtual = e; });
+}
 
 // Detecção direta no TikTok, sem passar pelo serviço de assinatura.
 // Retorna { aoVivo, roomId } ou lança erro com .codigo ('bloqueado',
@@ -170,7 +216,7 @@ const server = http.createServer((req, res) => {
     res.end(testPage);
   } else if (req.url === '/saude') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, servico: 'mano-leo', versao: '1.2', clientes: wss.clients.size, voz: VOZ, chaveAssinatura: !!chaveAssinaturaAtual }));
+    res.end(JSON.stringify({ ok: true, servico: 'mano-leo', versao: VERSAO_SERVIDOR, clientes: wss.clients.size, voz: VOZ, chaveAssinatura: !!chaveAssinaturaAtual, chaveEstado: estadoChaveAtual }));
   } else {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Não encontrado');
@@ -231,7 +277,7 @@ wss.on('connection', (ws) => {
   log('Um jogo conectou no servidor do Mano Léo.');
   // Confirma na hora que o servidor respondeu: o jogo distingue
   // "servidor não respondeu" de "live não encontrada".
-  send(ws, { type: 'status', status: 'conectado_servidor', message: 'Conectado no servidor do Mano Léo.' });
+  send(ws, { type: 'status', status: 'conectado_servidor', versaoServidor: VERSAO_SERVIDOR, message: 'Conectado no servidor do Mano Léo.' });
   let live = null;
   let reconnectTimer = null;
   let attempts = 0;
@@ -268,7 +314,8 @@ wss.on('connection', (ws) => {
     falando = true;
     // Voz neural brasileira gerada no servidor (MP3). Se o serviço de voz
     // falhar, a fala vai só com texto e o jogo usa legenda/voz reserva.
-    const audio = await gerarAudio(item.texto);
+    let audio = await gerarAudio(item.texto);
+    if (!audio) audio = await gerarAudio(item.texto); // uma segunda chance p/ voz
     if (closed) { falando = false; return; }
     const evento = {
       type: 'fala', texto: item.texto, motivo: item.motivo, user: item.user, idioma: IDIOMA,
@@ -347,17 +394,17 @@ wss.on('connection', (ws) => {
         bloqueiosSeguidos = 0;
         const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
         send(ws, {
-          type: 'status', status: 'nao_encontrado', proximaTentativaSeg: esperaSeg,
-          message: `Não achei a conta @${username}. Confira se o @ está certinho. Procurando de novo em ${esperaSeg}s...`,
+          type: 'status', status: 'erro', acao: 'corrigir_arroba',
+          message: `Não achei a conta @${username}. Confira o @ nos Controles e conecte de novo.`,
         });
+        return;
       } else if (err.codigo === 'bloqueado') {
         bloqueiosSeguidos += 1;
         const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
         send(ws, {
           type: 'status', status: 'erro', proximaTentativaSeg: esperaSeg,
-          message: `O TikTok barrou a verificação da live agora (limite temporário do servidor gratuito). ` +
-            `Esperando ${esperaSeg}s para não piorar o bloqueio. ` +
-            (chaveAssinaturaAtual ? '' : 'Colocar sua chave gratuita do Euler Stream no aplicativo resolve na maioria dos casos.'),
+          message: `⏳ O TikTok pediu uma pausa na verificação. Tentando de novo em ${esperaSeg}s. ` +
+            ((opcoesConexao.signApiKey || CHAVE_ASSINATURA_ENV) ? '' : 'Sua chave gratuita do Euler Stream no aplicativo ajuda nisso.'),
         });
       } else {
         const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
@@ -376,7 +423,7 @@ wss.on('connection', (ws) => {
       log(`@${username} não está ao vivo. Verifico de novo em ${esperaSeg}s (sem gastar assinatura).`);
       send(ws, {
         type: 'status', status: 'nao_encontrado', proximaTentativaSeg: esperaSeg,
-        message: `@${username} não está ao vivo agora. Assim que abrir a live eu reconheço (verifico a cada ${esperaSeg}s).`,
+        message: `@${username} não está ao vivo agora. Continuo procurando a cada ${esperaSeg}s.`,
       });
       scheduleReconnect(username);
       return;
@@ -387,8 +434,8 @@ wss.on('connection', (ws) => {
 
   async function conectarNaSala(username, roomId) {
     stopLive();
-    send(ws, { type: 'status', status: 'procurando', message: `Procurando a live de @${username}...` });
-    log(`Procurando a live de @${username} (tentativa ${attempts})...`);
+    send(ws, { type: 'status', status: 'entrando', message: `✅ Live de @${username} encontrada! Entrando na sala...` });
+    log(`Live de @${username} encontrada. Entrando na sala...`);
 
     const opcoes = {
       processInitialData: false,
@@ -397,7 +444,12 @@ wss.on('connection', (ws) => {
       fetchRoomInfoOnConnect: false,
       enableExtendedGiftInfo: false,
     };
-    if (chaveAssinaturaAtual) opcoes.apiKey = chaveAssinaturaAtual;
+    // Chave deste cliente (ou a do ambiente como reserva). Nunca a chave
+    // que outro cliente mandou antes: chave errada guardada não pode
+    // envenenar a próxima conexão.
+    const chaveCliente = opcoesConexao.signApiKey || CHAVE_ASSINATURA_ENV;
+    aplicarChaveAssinatura(chaveCliente);
+    if (chaveCliente) opcoes.apiKey = chaveCliente;
     if (opcoesConexao.sessionId && opcoesConexao.ttTargetIdc) {
       // Cookie da própria conta dele (opcional): ajuda quando o TikTok
       // desconfia do IP do servidor. Nunca é registrado no log.
@@ -516,44 +568,52 @@ wss.on('connection', (ws) => {
       const msg = String(err && err.message ? err.message : err);
       log(`Não conectou em @${username}: ${msg}`);
 
+      const msgMin = msg.toLowerCase();
+      const chaveInvalida = msgMin.includes('api key is invalid') || msgMin.includes('invalid api key');
+      const semChave = msgMin.includes('anonymous access is not available');
       const ehBloqueio = /sign|signature|api key|rate limit|too many|business plan|blocked|403|429|captcha|cloudflare/i.test(msg) ||
         /SignatureRateLimit|SignAPI|PremiumFeature/i.test(String(err && err.name || ''));
+      if (chaveInvalida) {
+        // Chave errada não se resolve esperando: para de tentar e diz o conserto.
+        estadoChaveAtual = 'invalida';
+        send(ws, { type: 'status', status: 'erro', acao: 'corrigir_chave', message: MSG_CHAVE_INVALIDA });
+        return;
+      }
       if (ehBloqueio) bloqueiosSeguidos += 1; else bloqueiosSeguidos = 0;
-      const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
+      let esperaMs = esperaProximaTentativa();
+      if (err && err.retryAfter) esperaMs = Math.max(esperaMs, Math.min(err.retryAfter, 3600000));
+      const esperaSeg = Math.round(esperaMs / 1000);
       if (/not.*live|offline|isn't live|isn't online|not online|no.*room|user.*not.*found/i.test(msg)) {
         send(ws, {
-          type: 'status',
-          status: 'nao_encontrado',
-          proximaTentativaSeg: esperaSeg,
-          message: `@${username} não está ao vivo agora (ou o @ não existe). Procurando de novo em ${esperaSeg}s...`,
+          type: 'status', status: 'nao_encontrado', proximaTentativaSeg: esperaSeg,
+          message: `@${username} não está ao vivo agora. Continuo procurando a cada ${esperaSeg}s.`,
+        });
+      } else if (semChave) {
+        // Sem chave, tentar de minuto em minuto só queima a cota anônima.
+        esperaMs = Math.max(esperaMs, 300000);
+        send(ws, {
+          type: 'status', status: 'erro', acao: 'colocar_chave', proximaTentativaSeg: Math.round(esperaMs / 1000),
+          message: '🔑 Falta sua chave gratuita do Euler Stream para entrar na live. ' +
+            'Crie em eulerstream.com (sem cartão), copie em Dashboard → API Keys e cole no aplicativo.',
         });
       } else if (ehBloqueio) {
         send(ws, {
-          type: 'status',
-          status: 'erro',
-          proximaTentativaSeg: esperaSeg,
-          message: `Sua live foi reconhecida, mas o serviço de assinatura barrou a entrada ` +
-            `(cota compartilhada do servidor gratuito esgotada). Esperando ${esperaSeg}s para tentar de novo. ` +
-            (chaveAssinaturaAtual
-              ? 'Sua chave própria já está configurada; se repetir, confira se ela está certinha no aplicativo.'
-              : 'Para resolver de vez, crie a chave gratuita do Euler Stream e cole no campo do aplicativo (guia no painel de controles).'),
+          type: 'status', status: 'erro', proximaTentativaSeg: esperaSeg,
+          message: `⏳ O serviço de entrada na live pediu uma pausa (limite temporário). ` +
+            `Tentando de novo em ${esperaSeg}s, sem você fazer nada.`,
         });
       } else if (/timeout/i.test(msg)) {
         send(ws, {
-          type: 'status',
-          status: 'erro',
-          proximaTentativaSeg: esperaSeg,
-          message: `O TikTok demorou demais para responder sobre @${username}. Tentando de novo em ${esperaSeg}s...`,
+          type: 'status', status: 'erro', proximaTentativaSeg: esperaSeg,
+          message: `O TikTok demorou para responder. Tentando de novo em ${esperaSeg}s...`,
         });
       } else {
         send(ws, {
-          type: 'status',
-          status: 'erro',
-          proximaTentativaSeg: esperaSeg,
-          message: `Não consegui reconhecer a live de @${username} agora. Tentando de novo em ${esperaSeg}s...`,
+          type: 'status', status: 'erro', proximaTentativaSeg: esperaSeg,
+          message: `Não consegui entrar na live agora. Tentando de novo em ${esperaSeg}s...`,
         });
       }
-      scheduleReconnect(username);
+      scheduleReconnect(username, esperaMs);
     }
   }
 
@@ -569,9 +629,9 @@ wss.on('connection', (ws) => {
     return VERIFICACAO_LIVE_MS + jitter;
   }
 
-  function scheduleReconnect(username) {
+  function scheduleReconnect(username, esperaMs) {
     if (closed) return;
-    const wait = esperaProximaTentativa();
+    const wait = esperaMs || esperaProximaTentativa();
     log(`Nova tentativa em ${Math.round(wait / 1000)}s para @${username}.`);
     reconnectTimer = setTimeout(() => connectLive(username), wait);
   }
@@ -590,14 +650,54 @@ wss.on('connection', (ws) => {
       bloqueiosSeguidos = 0;
       // Chave gratuita própria e cookie opcional vêm do aplicativo e ficam
       // só na memória do servidor (nunca no log, nunca em arquivo).
-      if (typeof msg.signApiKey === 'string' && msg.signApiKey.trim()) {
-        aplicarChaveAssinatura(msg.signApiKey.trim().slice(0, 200));
+      const chaveRecebida = limparChave(msg.signApiKey);
+      if (chaveRecebida) {
+        aplicarChaveAssinatura(chaveRecebida);
+        // Valida ANTES de procurar a live: chave errada avisa na hora, com o
+        // conserto, em vez de barrar na entrada com mensagem confusa.
+        validarChave(chaveRecebida).then((estado) => {
+          estadoChaveAtual = estado;
+          if (closed) return;
+          if (estado === 'invalida') {
+            send(ws, { type: 'status', status: 'erro', acao: 'corrigir_chave', message: MSG_CHAVE_INVALIDA });
+            return;
+          }
+          log(estado === 'valida'
+            ? 'Chave do Euler Stream conferida: válida.'
+            : 'Não consegui conferir a chave agora; seguindo para a live mesmo assim.');
+          connectLive(username);
+        });
+        opcoesConexao = {
+          signApiKey: chaveRecebida,
+          sessionId: typeof msg.sessionId === 'string' ? msg.sessionId.trim().slice(0, 300) : '',
+          ttTargetIdc: typeof msg.ttTargetIdc === 'string' ? msg.ttTargetIdc.trim().slice(0, 60) : '',
+        };
+        return;
       }
       opcoesConexao = {
+        signApiKey: '',
         sessionId: typeof msg.sessionId === 'string' ? msg.sessionId.trim().slice(0, 300) : '',
         ttTargetIdc: typeof msg.ttTargetIdc === 'string' ? msg.ttTargetIdc.trim().slice(0, 60) : '',
       };
       connectLive(username);
+    } else if (msg.type === 'validar_chave') {
+      const chave = limparChave(msg.signApiKey);
+      if (!chave) {
+        send(ws, { type: 'chave_resultado', estado: 'sem_chave',
+          message: 'Nenhuma chave colada ainda.' });
+        return;
+      }
+      aplicarChaveAssinatura(chave);
+      validarChave(chave).then((estado) => {
+        estadoChaveAtual = estado;
+        if (closed) return;
+        send(ws, {
+          type: 'chave_resultado', estado,
+          message: estado === 'valida' ? '✅ Chave válida! Pode conectar na live.'
+            : estado === 'invalida' ? MSG_CHAVE_INVALIDA
+            : '⚠️ Não consegui conferir a chave agora (rede). Tente de novo em instantes.',
+        });
+      });
     } else if (msg.type === 'disconnect') {
       stopLive();
       send(ws, { type: 'status', status: 'desconectado', message: 'Desconectado da live.' });
