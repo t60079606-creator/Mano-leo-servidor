@@ -12,7 +12,7 @@ const { TikTokLiveConnection, WebcastEvent, ControlEvent, SignConfig } = require
 const { gerarResposta, falaAbertura, temConteudoBloqueado, IDIOMA } = require('./brain');
 const { gerarAudio, VOZ } = require('./tts');
 
-const VERSAO_SERVIDOR = '1.4';
+const VERSAO_SERVIDOR = '1.5';
 const PORT = process.env.PORT || 3000;
 const MAX_CLIENTS = 20;           // limite de jogos conectados ao mesmo tempo
 const MAX_USERNAME_LEN = 30;
@@ -26,7 +26,8 @@ const INTERVALO_MIN_CHAMADA_MS = 240000; // no mínimo 4 min entre chamadas
 const MAX_RESPOSTAS_COMENTARIO_MIN = 8;  // teto de respostas a comentários/min
 const INTERVALO_MIN_COMENTARIO_MS = 5000; // respiro entre respostas a comentários
 const COOLDOWN_CURTIDA_MS = 120000; // agradecer curtidas no máximo a cada 2 min
-const COOLDOWN_ENTRADA_MS = 120000; // boas-vindas no máximo a cada 2 min
+const COOLDOWN_ENTRADA_MS = 25000;  // boas-vindas no máximo a cada 25s (live pequena percebe)
+const JANELA_AGRUPAR_ENTRADA_MS = 5000; // espera 5s juntando quem entra junto p/ cumprimentar de uma vez
 
 // ---------- Anti-bloqueio do TikTok / assinatura ----------
 // Causa do bloqueio ("TikTok barrou a leitura"): sem chave própria, a
@@ -288,6 +289,9 @@ wss.on('connection', (ws) => {
   let respostasComentario = []; // horários das respostas a comentários (amostragem)
   let ultimaFalaCurtida = 0;
   let ultimaFalaEntrada = 0;
+  let nomesBoasVindas = [];    // quem entrou e ainda nao foi cumprimentado
+  let timerBoasVindas = null;
+  const cumprimentadosRecentes = new Map(); // user -> horario (nao repetir p/ quem sai e volta)
   let bloqueiosSeguidos = 0;   // quantas vezes seguidas o TikTok/assinatura barrou
   let opcoesConexao = {};     // chave de assinatura / cookie vindos do aplicativo
   let eulerWs = null;         // rota principal de leitura (Euler Stream)
@@ -380,6 +384,7 @@ wss.on('connection', (ws) => {
   }, 30000);
 
   function stopLive() {
+    if (timerBoasVindas) { clearTimeout(timerBoasVindas); timerBoasVindas = null; nomesBoasVindas = []; }
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (eulerTimer) { clearTimeout(eulerTimer); eulerTimer = null; }
     aoVivo = false;
@@ -391,6 +396,46 @@ wss.on('connection', (ws) => {
       try { live.disconnect(); } catch (e) { /* já desconectado */ }
       live = null;
     }
+  }
+
+  // ----- Boas-vindas a quem entra -----
+  // Antes (v1.4) so cumprimentava depois de 5 entradas E 2 min de espera:
+  // numa live pequena isso quase nunca acontecia e parecia que ele ignorava
+  // quem entrava. Agora: junta quem entra numa janela de 5s e cumprimenta
+  // pelo nome (ate 3 nomes; mais que isso vira "e a galera que ta chegando"),
+  // no maximo uma boas-vindas a cada 25s, prioridade baixa (presente e
+  // comentario passam na frente). Sem nome no evento, saudacao generica.
+  function agendarBoasVindas(evento) {
+    const chave = String(evento.user || evento.nickname || '').toLowerCase();
+    const agora = Date.now();
+    if (chave) {
+      const ultimo = cumprimentadosRecentes.get(chave) || 0;
+      if (agora - ultimo < 10 * 60 * 1000) return; // saiu e voltou: nao repetir
+      cumprimentadosRecentes.set(chave, agora);
+      if (cumprimentadosRecentes.size > 500) {
+        for (const [k, t] of cumprimentadosRecentes) if (agora - t > 10 * 60 * 1000) cumprimentadosRecentes.delete(k);
+      }
+    }
+    const nome = String(evento.nickname || evento.user || '').trim();
+    if (nome && !nomesBoasVindas.some((n) => n.toLowerCase() === nome.toLowerCase())) {
+      nomesBoasVindas.push(nome);
+    } else if (!nome && nomesBoasVindas.length === 0) {
+      nomesBoasVindas.push(''); // entrada sem nome: saudacao generica
+    }
+    if (timerBoasVindas) return; // ja tem flush marcado; so acumula nomes
+    const esperaCooldown = Math.max(0, COOLDOWN_ENTRADA_MS - (agora - ultimaFalaEntrada));
+    const espera = Math.max(JANELA_AGRUPAR_ENTRADA_MS, esperaCooldown);
+    timerBoasVindas = setTimeout(() => {
+      timerBoasVindas = null;
+      if (closed || nomesBoasVindas.length === 0) { nomesBoasVindas = []; return; }
+      const nomes = nomesBoasVindas.filter(Boolean).slice(0, 3);
+      const extras = nomesBoasVindas.filter(Boolean).length > 3;
+      nomesBoasVindas = [];
+      ultimaFalaEntrada = Date.now();
+      entradasDesdeUltimaFala = 0;
+      const fala = gerarResposta({ type: 'join', nomes, extras, nickname: nomes[0] || '' });
+      if (fala) enfileirarFala(fala, nomes[0] || '', 1); // prioridade baixa
+    }, espera);
   }
 
   // ----- Eventos da live (vale para as duas rotas de leitura) -----
@@ -425,12 +470,7 @@ wss.on('connection', (ws) => {
       eventosSemChat += 1;
       send(ws, evento);
       ultimaAtividade = Date.now();
-      entradasDesdeUltimaFala += 1;
-      if (entradasDesdeUltimaFala >= 5 && Date.now() - ultimaFalaEntrada >= COOLDOWN_ENTRADA_MS) {
-        entradasDesdeUltimaFala = 0;
-        ultimaFalaEntrada = Date.now();
-        reagir(evento, false);
-      }
+      agendarBoasVindas(evento);
       return;
     }
     if (evento.type === 'viewers') {
@@ -589,9 +629,10 @@ wss.on('connection', (ws) => {
     } else if (tipo === 'WebcastRoomUserSeqMessage' || tipo === 'WebcastRoomUserMessage') {
       tratarEventoLive({ type: 'viewers',
         count: d.viewerCount || d.totalUser || d.total || d.count || 0 });
-    } else if (tipo === 'WebcastSocialMessage') {
-      tratarEventoLive({ type: 'join', user: quem.user, nickname: quem.nickname });
     }
+    // WebcastSocialMessage e seguir/compartilhar, NAO entrada na sala:
+    // quem entra chega como WebcastMemberMessage. Mapear social como join
+    // cumprimentava gente que nao tinha acabado de entrar.
   }
 
   // Tenta entrar pela rota Euler. Resolve true se entrou na sala; false se
@@ -737,19 +778,11 @@ wss.on('connection', (ws) => {
     });
 
     live.on(WebcastEvent.MEMBER, (d) => {
-      const evento = {
+      tratarEventoLive({
         type: 'join',
         user: d.user?.uniqueId || '',
         nickname: d.user?.nickname || '',
-      };
-      send(ws, evento);
-      ultimaAtividade = Date.now();
-      entradasDesdeUltimaFala += 1;
-      if (entradasDesdeUltimaFala >= 5 && Date.now() - ultimaFalaEntrada >= COOLDOWN_ENTRADA_MS) {
-        entradasDesdeUltimaFala = 0;
-        ultimaFalaEntrada = Date.now();
-        reagir(evento, false);
-      }
+      });
     });
 
     live.on(WebcastEvent.ROOM_USER, (d) => {
@@ -948,6 +981,13 @@ wss.on('connection', (ws) => {
           'que a resenha aqui tá boa demais, na moral!',
         motivo: 'exemplo',
       }, '', true);
+    } else if (msg.type === 'simulate_join') {
+      // Teste: simula entrada(s) na live para ouvir as boas-vindas.
+      const lista = Array.isArray(msg.users) && msg.users.length ? msg.users
+        : [{ user: msg.user || 'visitante_teste', nickname: msg.nickname || msg.user || 'visitante_teste' }];
+      for (const u of lista.slice(0, 10)) {
+        tratarEventoLive({ type: 'join', user: String(u.user || ''), nickname: String(u.nickname || u.user || '') });
+      }
     } else if (msg.type === 'simulate_gift') {
       const evento = {
         type: 'gift',

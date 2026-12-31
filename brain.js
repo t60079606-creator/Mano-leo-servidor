@@ -166,7 +166,20 @@ const FALAS = {
   entrada: [
     'Chegou gente nova! Cola aí, {nome}, a casa é sua!',
     'Opa, {nome} entrou na live! Chega mais pra resenha!',
-    'Salve, {nome}! Senta aí que a conversa tá boa!'
+    'Salve, {nome}! Senta aí que a conversa tá boa!',
+    'E aí, {nome}, seja bem-vindo! Que bom que você colou com a gente!'
+  ],
+  // Boas-vindas em grupo: {nomes} ja vem montado ("fulano e ciclano").
+  entrada_grupo: [
+    'Salve, {nomes}! Sejam bem-vindos, a casa é de vocês!',
+    'Opa, chegou a galera: {nomes}! Chega mais pra resenha!',
+    'E aí, {nomes}! Que bom ver vocês por aqui, senta aí que a conversa tá boa!'
+  ],
+  // Entrada sem nome no evento: saudacao generica curta, sem silencio total.
+  entrada_generica: [
+    'Chegou gente nova na live! Seja bem-vindo, cola aí pra resenha!',
+    'Opa, mais um chegando! Chega mais, a casa é sua!',
+    'Salve pra quem acabou de entrar! Senta aí que a conversa tá boa!'
   ],
   // Chamadas com a live parada: só convite para conversar. Sem pedido de
   // presente, curtida ou seguidor, sem pressão e sem promessa de troca.
@@ -220,7 +233,20 @@ function gerarResposta(evento) {
   }
 
   if (evento.type === 'join') {
-    return { texto: preencher(escolher('entrada', FALAS.entrada), nome), motivo: 'entrada' };
+    const nomes = (Array.isArray(evento.nomes) ? evento.nomes : [])
+      .map((n) => limparNome(n)).filter((n) => n && n !== 'meu parceiro');
+    if (nomes.length >= 2) {
+      let lista = nomes.slice(0, -1).join(', ') + ' e ' + nomes[nomes.length - 1];
+      if (evento.extras) lista += ' e a galera que tá chegando';
+      return { texto: escolher('entrada_grupo', FALAS.entrada_grupo).replaceAll('{nomes}', lista), motivo: 'entrada' };
+    }
+    if (nomes.length === 1) {
+      return { texto: preencher(escolher('entrada', FALAS.entrada), nomes[0]), motivo: 'entrada' };
+    }
+    if (evento.nickname || evento.user) {
+      return { texto: preencher(escolher('entrada', FALAS.entrada), nome), motivo: 'entrada' };
+    }
+    return { texto: escolher('entrada_generica', FALAS.entrada_generica), motivo: 'entrada' };
   }
 
   if (evento.type === 'chamada') {
