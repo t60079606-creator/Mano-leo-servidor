@@ -41,7 +41,40 @@ function log(msg) {
 }
 
 // ---------- Página de teste ----------
-const testPage = fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
+// O upload pelo celular pode achatar a pasta public e deixar o index.html
+// na raiz do repositório. Tenta os dois lugares e, se nenhum existir, usa
+// uma página mínima embutida — página de teste ausente nunca derruba o
+// servidor (WebSocket, voz e /saude continuam funcionando).
+const PAGINA_MINIMA = `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Servidor do Mano Léo</title>
+</head>
+<body style="font-family:sans-serif;background:#111;color:#eee;padding:24px;line-height:1.5">
+<h1>Servidor do Mano Léo no ar! 🎤</h1>
+<p>A página de teste completa não foi encontrada neste servidor, mas ele está
+funcionando: o jogo pode conectar pelo WebSocket deste mesmo endereço.</p>
+<p>Para conferir a saúde do servidor, abra <a href="/saude" style="color:#ffb347">/saude</a>.</p>
+</body>
+</html>`;
+
+function carregarPaginaTeste() {
+  const candidatos = [
+    path.join(__dirname, 'public', 'index.html'),
+    path.join(__dirname, 'index.html'),
+  ];
+  for (const caminho of candidatos) {
+    try {
+      return fs.readFileSync(caminho, 'utf8');
+    } catch (e) { /* tenta o próximo lugar */ }
+  }
+  console.log('Aviso: página de teste (public/index.html) não encontrada; usando página mínima embutida.');
+  return PAGINA_MINIMA;
+}
+
+const testPage = carregarPaginaTeste();
 
 const server = http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/index.html') {
