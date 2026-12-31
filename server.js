@@ -7,12 +7,12 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { WebSocketServer } = require('ws');
+const { WebSocketServer, WebSocket: WsClient } = require('ws');
 const { TikTokLiveConnection, WebcastEvent, ControlEvent, SignConfig } = require('tiktok-live-connector');
 const { gerarResposta, falaAbertura, temConteudoBloqueado, IDIOMA } = require('./brain');
 const { gerarAudio, VOZ } = require('./tts');
 
-const VERSAO_SERVIDOR = '1.3';
+const VERSAO_SERVIDOR = '1.4';
 const PORT = process.env.PORT || 3000;
 const MAX_CLIENTS = 20;           // limite de jogos conectados ao mesmo tempo
 const MAX_USERNAME_LEN = 30;
@@ -23,8 +23,8 @@ const MAX_FILA_FALAS = 3;           // falas esperando; excesso é descartado
 const INTERVALO_MIN_FALA_MS = 4000; // respiro mínimo entre uma fala e outra
 const LIVE_PARADA_MS = 180000;      // 3 min sem atividade para pensar em chamada
 const INTERVALO_MIN_CHAMADA_MS = 240000; // no mínimo 4 min entre chamadas
-const MAX_RESPOSTAS_COMENTARIO_MIN = 6;  // teto de respostas a comentários/min
-const INTERVALO_MIN_COMENTARIO_MS = 8000; // respiro entre respostas a comentários
+const MAX_RESPOSTAS_COMENTARIO_MIN = 8;  // teto de respostas a comentários/min
+const INTERVALO_MIN_COMENTARIO_MS = 5000; // respiro entre respostas a comentários
 const COOLDOWN_CURTIDA_MS = 120000; // agradecer curtidas no máximo a cada 2 min
 const COOLDOWN_ENTRADA_MS = 120000; // boas-vindas no máximo a cada 2 min
 
@@ -88,10 +88,7 @@ function aplicarChaveAssinatura(chave) {
   const limpa = limparChave(chave);
   if (limpa === chaveAssinaturaAtual) return;
   chaveAssinaturaAtual = limpa;
-  if (!limpa) {
-    try { SignConfig.apiKey = undefined; SignConfig.cachedInstances = undefined; } catch (e) {}
-    return;
-  }
+  if (!limpa) return; // cliente sem chave nunca apaga a chave valida guardada
   try {
     SignConfig.apiKey = limpa;
     // A biblioteca guarda os clientes de assinatura em cache; sem limpar,
@@ -293,6 +290,15 @@ wss.on('connection', (ws) => {
   let ultimaFalaEntrada = 0;
   let bloqueiosSeguidos = 0;   // quantas vezes seguidas o TikTok/assinatura barrou
   let opcoesConexao = {};     // chave de assinatura / cookie vindos do aplicativo
+  let eulerWs = null;         // rota principal de leitura (Euler Stream)
+  let eulerTimer = null;
+  let comentariosLidos = 0;   // contador real de comentarios recebidos da live
+  let eventosSemChat = 0;     // join/like/gift recebidos (prova que entrou na sala)
+  let entrouNaSalaEm = 0;
+  let avisouSemChat = false;
+  let tentouReservaSemChat = false;
+  let verificacoesFechada = 0; // deteccao disse fechada N vezes seguidas
+  let ultimoUsername = '';
 
   // ----- Fila de falas: uma de cada vez, sem atropelar -----
   const filaFalas = [];
@@ -301,9 +307,12 @@ wss.on('connection', (ws) => {
 
   function enfileirarFala(fala, user, prioridade) {
     if (!fala || !fala.texto) return;
-    const item = { texto: fala.texto, motivo: fala.motivo, user: user || '' };
-    if (prioridade) filaFalas.unshift(item);
-    else filaFalas.push(item);
+    const nivel = prioridade === true ? 3 : (Number(prioridade) || 1);
+    const item = { texto: fala.texto, motivo: fala.motivo, user: user || '', nivel };
+    // Comentario passa na frente de entrada/curtida/chamada; presente e
+    // abertura passam na frente de tudo. Dentro do mesmo nivel, ordem de chegada.
+    let pos = filaFalas.findIndex((f) => f.nivel < nivel);
+    if (pos === -1) filaFalas.push(item); else filaFalas.splice(pos, 0, item);
     while (filaFalas.length > MAX_FILA_FALAS) filaFalas.pop(); // descarta o excesso
     processarFila();
   }
@@ -349,7 +358,7 @@ wss.on('connection', (ws) => {
       if (!fala) return;
       ultimaRespostaComentario = agora;
       respostasComentario.push(agora);
-      enfileirarFala(fala, evento.user, prioridade);
+      enfileirarFala(fala, evento.user, 2);
       return;
     }
     const fala = gerarResposta(evento);
@@ -372,14 +381,108 @@ wss.on('connection', (ws) => {
 
   function stopLive() {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (eulerTimer) { clearTimeout(eulerTimer); eulerTimer = null; }
     aoVivo = false;
+    if (eulerWs) {
+      try { eulerWs.removeAllListeners(); eulerWs.close(); } catch (e) { /* ja fechado */ }
+      eulerWs = null;
+    }
     if (live) {
       try { live.disconnect(); } catch (e) { /* já desconectado */ }
       live = null;
     }
   }
 
+  // ----- Eventos da live (vale para as duas rotas de leitura) -----
+  function tratarEventoLive(evento) {
+    if (evento.type === 'comment') {
+      comentariosLidos += 1;
+      evento.comentariosLidos = comentariosLidos;
+      if (!temConteudoBloqueado(evento.text)) send(ws, evento);
+      reagir(evento, false);
+      return;
+    }
+    if (evento.type === 'gift') {
+      eventosSemChat += 1;
+      send(ws, evento);
+      if (evento.repeatEnd === false) { ultimaAtividade = Date.now(); return; }
+      reagir(evento, true);
+      return;
+    }
+    if (evento.type === 'like') {
+      eventosSemChat += 1;
+      send(ws, evento);
+      ultimaAtividade = Date.now();
+      likesDesdeUltimaFala += evento.count || 1;
+      if (likesDesdeUltimaFala >= 50 && Date.now() - ultimaFalaCurtida >= COOLDOWN_CURTIDA_MS) {
+        likesDesdeUltimaFala = 0;
+        ultimaFalaCurtida = Date.now();
+        reagir(evento, false);
+      }
+      return;
+    }
+    if (evento.type === 'join') {
+      eventosSemChat += 1;
+      send(ws, evento);
+      ultimaAtividade = Date.now();
+      entradasDesdeUltimaFala += 1;
+      if (entradasDesdeUltimaFala >= 5 && Date.now() - ultimaFalaEntrada >= COOLDOWN_ENTRADA_MS) {
+        entradasDesdeUltimaFala = 0;
+        ultimaFalaEntrada = Date.now();
+        reagir(evento, false);
+      }
+      return;
+    }
+    if (evento.type === 'viewers') {
+      send(ws, { type: 'viewers', count: evento.count || 0, comentariosLidos });
+    }
+  }
+
+  function marcarAoVivo(username, roomId, rota) {
+    const primeiraVez = !aoVivo;
+    aoVivo = true;
+    attempts = 0;
+    bloqueiosSeguidos = 0;
+    verificacoesFechada = 0;
+    entrouNaSalaEm = Date.now();
+    avisouSemChat = false;
+    ultimaAtividade = Date.now();
+    log(`Conectado na live de @${username} pela rota ${rota}! Sala ${roomId || ''}`);
+    send(ws, {
+      type: 'status', status: 'ao_vivo', comentariosLidos,
+      message: `Conectado na live de @${username}. O Mano Léo já está ouvindo os comentários!`,
+      roomId: roomId || null,
+    });
+    if (primeiraVez) {
+      CHECKLIST_DIRETRIZES.forEach((linha) => log(linha));
+      enfileirarFala(falaAbertura(), '', true);
+    }
+  }
+
+  // Vigia do chat: entrou na sala, join/like chegam, mas nenhum comentario
+  // em 2 minutos = a rota nao esta entregando chat. Avisa a verdade e tenta
+  // a outra rota uma vez, em vez de fingir que esta lendo.
+  const vigiaChatTimer = setInterval(() => {
+    if (closed || !aoVivo || avisouSemChat) return;
+    if (Date.now() - entrouNaSalaEm < 120000) return;
+    if (comentariosLidos > 0 || eventosSemChat === 0) return;
+    avisouSemChat = true;
+    log('Na sala ha 2 min, eventos chegam, mas nenhum comentario. Tentando a outra rota de leitura.');
+    send(ws, {
+      type: 'status', status: 'ao_vivo', comentariosLidos,
+      message: '⚠️ Entrei na sua live, mas os comentários ainda não estão chegando aqui. ' +
+        'Estou trocando a rota de leitura para resolver — continua a live que eu te aviso.',
+    });
+    if (!tentouReservaSemChat && ultimoUsername) {
+      tentouReservaSemChat = true;
+      const u = ultimoUsername;
+      stopLive();
+      conectarNaSala(u, '');
+    }
+  }, 15000);
+
   async function connectLive(username) {
+    ultimoUsername = username;
     stopLive();
     attempts += 1;
     send(ws, { type: 'status', status: 'procurando', message: `Procurando a live de @${username}...` });
@@ -419,6 +522,16 @@ wss.on('connection', (ws) => {
     if (closed) return;
     if (!deteccao.aoVivo) {
       bloqueiosSeguidos = 0;
+      verificacoesFechada += 1;
+      const chave = opcoesConexao.signApiKey || CHAVE_ASSINATURA_ENV;
+      // A deteccao direta as vezes diz "fechada" com a live aberta (falso
+      // negativo visto em teste real). Com chave, a cada 3a verificacao
+      // tenta entrar pela rota Euler mesmo assim, sem martelar.
+      if (chave && verificacoesFechada % 3 === 0) {
+        log(`Deteccao disse fechada, mas vou conferir pela rota Euler (@${username}).`);
+        const entrou = await conectarEuler(username, chave);
+        if (entrou || closed) return;
+      }
       const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
       log(`@${username} não está ao vivo. Verifico de novo em ${esperaSeg}s (sem gastar assinatura).`);
       send(ws, {
@@ -428,8 +541,122 @@ wss.on('connection', (ws) => {
       scheduleReconnect(username);
       return;
     }
+    verificacoesFechada = 0;
     log(`@${username} está AO VIVO (sala ${deteccao.roomId}). Conectando para escutar...`);
+    const chave = opcoesConexao.signApiKey || CHAVE_ASSINATURA_ENV;
+    if (chave) {
+      const entrou = await conectarEuler(username, chave);
+      if (entrou || closed) return;
+      log('Rota Euler nao entrou; tentando a rota reserva.');
+    }
     conectarNaSala(username, deteccao.roomId);
+  }
+
+
+  // ----- Rota principal de leitura: WebSocket gerenciado do Euler Stream -----
+  // Causa do "nao le os comentarios" (v1.3): a rota antiga (assinatura +
+  // socket direto no TikTok) entrava na sala e recebia join/like/gift, mas
+  // NAO entregava WebcastChatMessage — testado em lives reais grandes e
+  // interativas: centenas de entradas/curtidas, zero comentarios. A rota
+  // gerenciada do Euler (ws.eulerstream.com) entrega os eventos decodificados
+  // em JSON, incluindo o chat, usando a mesma chave gratuita dele.
+  function usuarioDoEvento(d) {
+    const u = (d && (d.user || d.userInfo || d.sender)) || {};
+    return {
+      user: String(u.uniqueId || u.unique_id || u.displayId || d.uniqueId || ''),
+      nickname: String(u.nickname || u.nickName || u.displayName || d.nickname || ''),
+    };
+  }
+
+  function tratarMensagemEuler(tipo, d) {
+    if (!d || typeof d !== 'object') return;
+    const quem = usuarioDoEvento(d);
+    if (tipo === 'WebcastChatMessage') {
+      tratarEventoLive({ type: 'comment', user: quem.user, nickname: quem.nickname,
+        text: String(d.comment || d.text || d.content || '') });
+    } else if (tipo === 'WebcastGiftMessage') {
+      const g = d.giftDetails || d.gift || {};
+      tratarEventoLive({ type: 'gift', user: quem.user, nickname: quem.nickname,
+        giftName: g.giftName || g.name || d.giftName || 'presente',
+        count: d.repeatCount || d.count || 1,
+        diamonds: g.diamondCount || d.diamondCount || 0,
+        repeatEnd: d.repeatEnd });
+    } else if (tipo === 'WebcastLikeMessage') {
+      tratarEventoLive({ type: 'like', user: quem.user,
+        count: d.likeCount || d.count || 1, total: d.totalLikeCount || d.total || 0 });
+    } else if (tipo === 'WebcastMemberMessage') {
+      tratarEventoLive({ type: 'join', user: quem.user, nickname: quem.nickname });
+    } else if (tipo === 'WebcastRoomUserSeqMessage' || tipo === 'WebcastRoomUserMessage') {
+      tratarEventoLive({ type: 'viewers',
+        count: d.viewerCount || d.totalUser || d.total || d.count || 0 });
+    } else if (tipo === 'WebcastSocialMessage') {
+      tratarEventoLive({ type: 'join', user: quem.user, nickname: quem.nickname });
+    }
+  }
+
+  // Tenta entrar pela rota Euler. Resolve true se entrou na sala; false se
+  // nao entrou (offline, chave recusada, timeout) para quem chamou decidir
+  // a reserva/espera. Nunca fica pendurado sem resposta.
+  function conectarEuler(username, chave) {
+    return new Promise((resolve) => {
+      stopLive();
+      send(ws, { type: 'status', status: 'entrando',
+        message: `✅ Live de @${username} encontrada! Entrando na sala...` });
+      log(`Entrando na live de @${username} pela rota Euler Stream...`);
+      const url = 'wss://ws.eulerstream.com?uniqueId=' + encodeURIComponent(username) +
+        '&apiKey=' + encodeURIComponent(chave);
+      let resolvido = false;
+      let entrou = false;
+      const terminar = (ok) => { if (!resolvido) { resolvido = true; resolve(ok); } };
+      let sock;
+      try { sock = new WsClient(url); } catch (e) { terminar(false); return; }
+      eulerWs = sock;
+      eulerTimer = setTimeout(() => {
+        if (!entrou) { log('Rota Euler nao confirmou a sala em 20s.'); terminar(false); }
+      }, 20000);
+      sock.on('message', (raw) => {
+        let frame;
+        try { frame = JSON.parse(raw.toString()); } catch (e) { return; }
+        const mensagens = Array.isArray(frame.messages) ? frame.messages
+          : (frame.type ? [frame] : []);
+        for (const m of mensagens) {
+          const tipo = m.type || m.event || '';
+          const dados = m.data || m.payload || m;
+          if (tipo === 'roomInfo' || tipo === 'workerInfo') {
+            const sala = dados.roomInfo || dados.room || dados;
+            const roomId = sala.roomId || sala.id || '';
+            const statusSala = sala.status;
+            if (tipo === 'roomInfo' && (statusSala === 4 || sala.isLive === false)) {
+              log(`Rota Euler: @${username} nao esta ao vivo.`);
+              terminar(false);
+              try { sock.close(); } catch (e) {}
+              return;
+            }
+            if (!entrou) { entrou = true; marcarAoVivo(username, roomId, 'Euler'); terminar(true); }
+            continue;
+          }
+          if (!entrou && /^Webcast/.test(tipo)) {
+            entrou = true; marcarAoVivo(username, '', 'Euler'); terminar(true);
+          }
+          tratarMensagemEuler(tipo, dados);
+        }
+      });
+      sock.on('error', (err) => {
+        log('Rota Euler erro: ' + (err && err.message ? err.message : err));
+        if (!entrou) terminar(false);
+      });
+      sock.on('close', (codigo) => {
+        if (eulerWs === sock) eulerWs = null;
+        if (closed) return;
+        if (!entrou) { log(`Rota Euler fechou antes de entrar (codigo ${codigo}).`); terminar(false); return; }
+        aoVivo = false;
+        const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
+        send(ws, { type: 'status', status: 'erro', proximaTentativaSeg: esperaSeg, comentariosLidos,
+          message: `A conexão com a live caiu. Reconectando em ${esperaSeg}s... ` +
+            `(comentários lidos até aqui: ${comentariosLidos})` });
+        scheduleReconnect(username);
+      });
+    });
   }
 
   async function conectarNaSala(username, roomId) {
@@ -526,7 +753,7 @@ wss.on('connection', (ws) => {
     });
 
     live.on(WebcastEvent.ROOM_USER, (d) => {
-      send(ws, { type: 'viewers', count: d.viewerCount || 0 });
+      tratarEventoLive({ type: 'viewers', count: d.viewerCount || d.totalUser || d.total || 0 });
     });
 
     live.on(ControlEvent.DISCONNECTED, () => {
@@ -739,6 +966,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     closed = true;
     clearInterval(chamadaTimer);
+    clearInterval(vigiaChatTimer);
     if (falaTimer) clearTimeout(falaTimer);
     stopLive();
     log('Um jogo desconectou do servidor.');
@@ -747,6 +975,7 @@ wss.on('connection', (ws) => {
   ws.on('error', () => {
     closed = true;
     clearInterval(chamadaTimer);
+    clearInterval(vigiaChatTimer);
     if (falaTimer) clearTimeout(falaTimer);
     stopLive();
   });
