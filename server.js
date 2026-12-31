@@ -8,7 +8,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
-const { TikTokLiveConnection, WebcastEvent, ControlEvent } = require('tiktok-live-connector');
+const { TikTokLiveConnection, WebcastEvent, ControlEvent, SignConfig } = require('tiktok-live-connector');
 const { gerarResposta, falaAbertura, temConteudoBloqueado, IDIOMA } = require('./brain');
 const { gerarAudio, VOZ } = require('./tts');
 
@@ -26,6 +26,94 @@ const MAX_RESPOSTAS_COMENTARIO_MIN = 6;  // teto de respostas a comentários/min
 const INTERVALO_MIN_COMENTARIO_MS = 8000; // respiro entre respostas a comentários
 const COOLDOWN_CURTIDA_MS = 120000; // agradecer curtidas no máximo a cada 2 min
 const COOLDOWN_ENTRADA_MS = 120000; // boas-vindas no máximo a cada 2 min
+
+// ---------- Anti-bloqueio do TikTok / assinatura ----------
+// Causa do bloqueio ("TikTok barrou a leitura"): sem chave própria, a
+// assinatura da conexão usa a cota anônima compartilhada do IP do servidor
+// (no Render gratuito esse IP é dividido com muita gente e a cota vive
+// esgotada). E tentar conectar a cada 5-30s, mesmo com a live fechada,
+// queimava essa cota e piorava o bloqueio.
+// Correção em três frentes:
+//  1. Detectar se a live está aberta direto no TikTok (endpoint público
+//     api-live), sem gastar assinatura; só conectar de verdade quando a
+//     live estiver aberta (status 2).
+//  2. Chave gratuita própria do Euler Stream (plano Community, sem cartão):
+//     vem da variável SIGN_API_KEY do servidor ou do campo no aplicativo.
+//     Com ela, a cota é só dele, não a compartilhada do IP.
+//  3. Nada de martelar: verificação a cada ~30s com variação, e espera
+//     longa (1-5 min) quando o TikTok/serviço de assinatura barrar.
+const CHAVE_ASSINATURA_ENV = (process.env.SIGN_API_KEY || process.env.EULER_API_KEY || '').trim();
+const VERIFICACAO_LIVE_MS = 30000;      // checar se a live abriu a cada ~30s
+const CACHE_DETECCAO_MS = 20000;        // reaproveitar detecção recente do mesmo @
+const UA_NAVEGADOR = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+let chaveAssinaturaAtual = '';
+function aplicarChaveAssinatura(chave) {
+  const limpa = String(chave || '').trim();
+  if (!limpa || limpa === chaveAssinaturaAtual) return;
+  chaveAssinaturaAtual = limpa;
+  try {
+    SignConfig.apiKey = limpa;
+    // A biblioteca guarda os clientes de assinatura em cache; sem limpar,
+    // a chave nova só valeria depois de reiniciar o servidor.
+    SignConfig.cachedInstances = undefined;
+    log('Chave de assinatura própria configurada (cota só sua, sem compartilhar com o IP do servidor).');
+  } catch (e) {
+    log('Aviso: não consegui aplicar a chave de assinatura: ' + e.message);
+  }
+}
+if (CHAVE_ASSINATURA_ENV) aplicarChaveAssinatura(CHAVE_ASSINATURA_ENV);
+
+// Detecção direta no TikTok, sem passar pelo serviço de assinatura.
+// Retorna { aoVivo, roomId } ou lança erro com .codigo ('bloqueado',
+// 'nao_encontrado', 'rede') para a mensagem certa no aplicativo.
+const cacheDeteccao = new Map(); // username -> { em, resultado }
+async function detectarLive(username) {
+  const cache = cacheDeteccao.get(username);
+  if (cache && Date.now() - cache.em < CACHE_DETECCAO_MS) return cache.resultado;
+  const url = 'https://www.tiktok.com/api-live/user/room/?aid=1988&sourceType=54&uniqueId=' +
+    encodeURIComponent(username);
+  let resp;
+  try {
+    resp = await fetch(url, {
+      headers: {
+        'User-Agent': UA_NAVEGADOR,
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+        'Accept': 'application/json, text/plain, */*',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (e) {
+    const erro = new Error('rede: ' + e.message); erro.codigo = 'rede'; throw erro;
+  }
+  if (resp.status === 403 || resp.status === 429) {
+    const erro = new Error('TikTok respondeu HTTP ' + resp.status + ' na detecção');
+    erro.codigo = 'bloqueado'; throw erro;
+  }
+  let dados = null;
+  try { dados = await resp.json(); } catch (e) { /* corpo não é JSON */ }
+  if (!dados || typeof dados.statusCode !== 'number') {
+    const erro = new Error('resposta inesperada do TikTok (HTTP ' + resp.status + ')');
+    erro.codigo = resp.status === 200 ? 'bloqueado' : 'rede'; throw erro;
+  }
+  if (dados.statusCode === 19881007) {
+    const erro = new Error('usuário não encontrado'); erro.codigo = 'nao_encontrado'; throw erro;
+  }
+  if (dados.statusCode !== 0) {
+    const erro = new Error('TikTok statusCode ' + dados.statusCode);
+    erro.codigo = 'bloqueado'; throw erro;
+  }
+  const sala = dados.data && dados.data.liveRoom;
+  const usuario = dados.data && dados.data.user;
+  const statusSala = sala && typeof sala.status === 'number' ? sala.status
+    : (usuario && typeof usuario.status === 'number' ? usuario.status : null);
+  const roomId = (usuario && usuario.roomId) || (sala && sala.roomId) || '';
+  // status 2 = ao vivo agora. O roomId sozinho não prova nada: ele continua
+  // existindo depois que a live acaba (status 4 = encerrada).
+  const resultado = { aoVivo: statusSala === 2 && !!roomId && roomId !== '0', roomId: String(roomId || '') };
+  cacheDeteccao.set(username, { em: Date.now(), resultado });
+  return resultado;
+}
 
 const CHECKLIST_DIRETRIZES = [
   'Diretrizes da LIVE do TikTok — checklist do criador:',
@@ -82,7 +170,7 @@ const server = http.createServer((req, res) => {
     res.end(testPage);
   } else if (req.url === '/saude') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, servico: 'mano-leo', clientes: wss.clients.size, voz: VOZ }));
+    res.end(JSON.stringify({ ok: true, servico: 'mano-leo', versao: '1.2', clientes: wss.clients.size, voz: VOZ, chaveAssinatura: !!chaveAssinaturaAtual }));
   } else {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Não encontrado');
@@ -157,6 +245,8 @@ wss.on('connection', (ws) => {
   let respostasComentario = []; // horários das respostas a comentários (amostragem)
   let ultimaFalaCurtida = 0;
   let ultimaFalaEntrada = 0;
+  let bloqueiosSeguidos = 0;   // quantas vezes seguidas o TikTok/assinatura barrou
+  let opcoesConexao = {};     // chave de assinatura / cookie vindos do aplicativo
 
   // ----- Fila de falas: uma de cada vez, sem atropelar -----
   const filaFalas = [];
@@ -246,13 +336,80 @@ wss.on('connection', (ws) => {
     stopLive();
     attempts += 1;
     send(ws, { type: 'status', status: 'procurando', message: `Procurando a live de @${username}...` });
+    log(`Verificando se @${username} está ao vivo (tentativa ${attempts})...`);
+    let deteccao;
+    try {
+      deteccao = await detectarLive(username);
+    } catch (err) {
+      if (closed) return;
+      log(`Detecção de @${username} falhou: ${err.message}`);
+      if (err.codigo === 'nao_encontrado') {
+        bloqueiosSeguidos = 0;
+        const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
+        send(ws, {
+          type: 'status', status: 'nao_encontrado', proximaTentativaSeg: esperaSeg,
+          message: `Não achei a conta @${username}. Confira se o @ está certinho. Procurando de novo em ${esperaSeg}s...`,
+        });
+      } else if (err.codigo === 'bloqueado') {
+        bloqueiosSeguidos += 1;
+        const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
+        send(ws, {
+          type: 'status', status: 'erro', proximaTentativaSeg: esperaSeg,
+          message: `O TikTok barrou a verificação da live agora (limite temporário do servidor gratuito). ` +
+            `Esperando ${esperaSeg}s para não piorar o bloqueio. ` +
+            (chaveAssinaturaAtual ? '' : 'Colocar sua chave gratuita do Euler Stream no aplicativo resolve na maioria dos casos.'),
+        });
+      } else {
+        const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
+        send(ws, {
+          type: 'status', status: 'erro', proximaTentativaSeg: esperaSeg,
+          message: `Não consegui falar com o TikTok agora para verificar @${username}. Tentando de novo em ${esperaSeg}s...`,
+        });
+      }
+      scheduleReconnect(username);
+      return;
+    }
+    if (closed) return;
+    if (!deteccao.aoVivo) {
+      bloqueiosSeguidos = 0;
+      const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
+      log(`@${username} não está ao vivo. Verifico de novo em ${esperaSeg}s (sem gastar assinatura).`);
+      send(ws, {
+        type: 'status', status: 'nao_encontrado', proximaTentativaSeg: esperaSeg,
+        message: `@${username} não está ao vivo agora. Assim que abrir a live eu reconheço (verifico a cada ${esperaSeg}s).`,
+      });
+      scheduleReconnect(username);
+      return;
+    }
+    log(`@${username} está AO VIVO (sala ${deteccao.roomId}). Conectando para escutar...`);
+    conectarNaSala(username, deteccao.roomId);
+  }
+
+  async function conectarNaSala(username, roomId) {
+    stopLive();
+    send(ws, { type: 'status', status: 'procurando', message: `Procurando a live de @${username}...` });
     log(`Procurando a live de @${username} (tentativa ${attempts})...`);
 
-    live = new TikTokLiveConnection(username, {
+    const opcoes = {
       processInitialData: false,
-      fetchRoomInfoOnConnect: true,
+      // A detecção direta já confirmou a live e a sala; buscar room info de
+      // novo só gastaria requisição e aumentaria a chance de bloqueio.
+      fetchRoomInfoOnConnect: false,
       enableExtendedGiftInfo: false,
-    });
+    };
+    if (chaveAssinaturaAtual) opcoes.apiKey = chaveAssinaturaAtual;
+    if (opcoesConexao.sessionId && opcoesConexao.ttTargetIdc) {
+      // Cookie da própria conta dele (opcional): ajuda quando o TikTok
+      // desconfia do IP do servidor. Nunca é registrado no log.
+      opcoes.session = {
+        cookie: {
+          type: 'cookie',
+          value: { sessionId: opcoesConexao.sessionId, ttTargetIdc: opcoesConexao.ttTargetIdc },
+        },
+      };
+      opcoes.authenticateWs = true;
+    }
+    live = new TikTokLiveConnection(username, opcoes);
 
     live.on(WebcastEvent.CHAT, (d) => {
       const evento = {
@@ -338,11 +495,12 @@ wss.on('connection', (ws) => {
       // Tempo limite na detecção: se o TikTok não responder em 25s,
       // avisa o jogo e tenta de novo, em vez de ficar pendurado sem status.
       const state = await Promise.race([
-        live.connect(),
+        live.connect(roomId || undefined),
         new Promise((_, reject) => setTimeout(
           () => reject(new Error('timeout: o TikTok demorou demais para responder')), 25000)),
       ]);
       attempts = 0;
+      bloqueiosSeguidos = 0;
       aoVivo = true;
       ultimaAtividade = Date.now();
       log(`Conectado na live de @${username}! Sala ${state.roomId || ''}`);
@@ -358,6 +516,9 @@ wss.on('connection', (ws) => {
       const msg = String(err && err.message ? err.message : err);
       log(`Não conectou em @${username}: ${msg}`);
 
+      const ehBloqueio = /sign|signature|api key|rate limit|too many|business plan|blocked|403|429|captcha|cloudflare/i.test(msg) ||
+        /SignatureRateLimit|SignAPI|PremiumFeature/i.test(String(err && err.name || ''));
+      if (ehBloqueio) bloqueiosSeguidos += 1; else bloqueiosSeguidos = 0;
       const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
       if (/not.*live|offline|isn't live|isn't online|not online|no.*room|user.*not.*found/i.test(msg)) {
         send(ws, {
@@ -366,12 +527,16 @@ wss.on('connection', (ws) => {
           proximaTentativaSeg: esperaSeg,
           message: `@${username} não está ao vivo agora (ou o @ não existe). Procurando de novo em ${esperaSeg}s...`,
         });
-      } else if (/sign|signature|api key|rate limit|blocked|403|captcha/i.test(msg)) {
+      } else if (ehBloqueio) {
         send(ws, {
           type: 'status',
           status: 'erro',
           proximaTentativaSeg: esperaSeg,
-          message: `O TikTok barrou a leitura da live agora (limite temporário do servidor). Tentando de novo em ${esperaSeg}s...`,
+          message: `Sua live foi reconhecida, mas o serviço de assinatura barrou a entrada ` +
+            `(cota compartilhada do servidor gratuito esgotada). Esperando ${esperaSeg}s para tentar de novo. ` +
+            (chaveAssinaturaAtual
+              ? 'Sua chave própria já está configurada; se repetir, confira se ela está certinha no aplicativo.'
+              : 'Para resolver de vez, crie a chave gratuita do Euler Stream e cole no campo do aplicativo (guia no painel de controles).'),
         });
       } else if (/timeout/i.test(msg)) {
         send(ws, {
@@ -392,10 +557,16 @@ wss.on('connection', (ws) => {
     }
   }
 
-  // Espera entre tentativas de reconhecer a live: 5s, 10s, 20s, depois 30s.
-  // Teto menor que antes para reconhecer a live logo que ela abrir.
+  // Espera entre verificações: ~30s quando a live só está fechada (a
+  // detecção direta não gasta assinatura) e 1 a 5 minutos quando o TikTok
+  // ou o serviço de assinatura barrar — martelar só prolonga o bloqueio.
+  // A variação aleatória (jitter) evita padrão robótico de requisições.
   function esperaProximaTentativa() {
-    return Math.min(30000, 5000 * Math.pow(2, Math.min(Math.max(attempts - 1, 0), 3)));
+    const jitter = Math.floor(Math.random() * 5000);
+    if (bloqueiosSeguidos > 0) {
+      return Math.min(300000, 60000 * Math.pow(2, Math.min(bloqueiosSeguidos - 1, 2))) + jitter;
+    }
+    return VERIFICACAO_LIVE_MS + jitter;
   }
 
   function scheduleReconnect(username) {
@@ -416,6 +587,16 @@ wss.on('connection', (ws) => {
         return;
       }
       attempts = 0;
+      bloqueiosSeguidos = 0;
+      // Chave gratuita própria e cookie opcional vêm do aplicativo e ficam
+      // só na memória do servidor (nunca no log, nunca em arquivo).
+      if (typeof msg.signApiKey === 'string' && msg.signApiKey.trim()) {
+        aplicarChaveAssinatura(msg.signApiKey.trim().slice(0, 200));
+      }
+      opcoesConexao = {
+        sessionId: typeof msg.sessionId === 'string' ? msg.sessionId.trim().slice(0, 300) : '',
+        ttTargetIdc: typeof msg.ttTargetIdc === 'string' ? msg.ttTargetIdc.trim().slice(0, 60) : '',
+      };
       connectLive(username);
     } else if (msg.type === 'disconnect') {
       stopLive();
