@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: mano-leo-servidor
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /saude
