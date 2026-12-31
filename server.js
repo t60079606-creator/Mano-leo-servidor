@@ -107,6 +107,18 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server });
 
+// Batimento: pinga cada jogo a cada 30s e derruba conexão morta em silêncio
+// (celular que trocou de rede, Render que dormiu). Sem isso o jogo pode
+// ficar preso achando que está conectado, sem receber status nenhum.
+const batimento = setInterval(() => {
+  wss.clients.forEach((cliente) => {
+    if (cliente.isAlive === false) { cliente.terminate(); return; }
+    cliente.isAlive = false;
+    try { cliente.ping(); } catch (e) { /* fecha no próximo ciclo */ }
+  });
+}, 30000);
+wss.on('close', () => clearInterval(batimento));
+
 function send(ws, obj) {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
 }
@@ -126,7 +138,12 @@ wss.on('connection', (ws) => {
     return;
   }
 
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
   log('Um jogo conectou no servidor do Mano Léo.');
+  // Confirma na hora que o servidor respondeu: o jogo distingue
+  // "servidor não respondeu" de "live não encontrada".
+  send(ws, { type: 'status', status: 'conectado_servidor', message: 'Conectado no servidor do Mano Léo.' });
   let live = null;
   let reconnectTimer = null;
   let attempts = 0;
@@ -307,11 +324,24 @@ wss.on('connection', (ws) => {
       if (closed) return;
       aoVivo = false;
       log(`A conexão com a live de @${username} caiu.`);
+      const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
+      send(ws, {
+        type: 'status',
+        status: 'erro',
+        proximaTentativaSeg: esperaSeg,
+        message: `A conexão com a live de @${username} caiu. Reconectando em ${esperaSeg}s...`,
+      });
       scheduleReconnect(username);
     });
 
     try {
-      const state = await live.connect();
+      // Tempo limite na detecção: se o TikTok não responder em 25s,
+      // avisa o jogo e tenta de novo, em vez de ficar pendurado sem status.
+      const state = await Promise.race([
+        live.connect(),
+        new Promise((_, reject) => setTimeout(
+          () => reject(new Error('timeout: o TikTok demorou demais para responder')), 25000)),
+      ]);
       attempts = 0;
       aoVivo = true;
       ultimaAtividade = Date.now();
@@ -328,32 +358,49 @@ wss.on('connection', (ws) => {
       const msg = String(err && err.message ? err.message : err);
       log(`Não conectou em @${username}: ${msg}`);
 
+      const esperaSeg = Math.round(esperaProximaTentativa() / 1000);
       if (/not.*live|offline|isn't live|isn't online|not online|no.*room|user.*not.*found/i.test(msg)) {
         send(ws, {
           type: 'status',
           status: 'nao_encontrado',
-          message: `@${username} não está ao vivo agora (ou o @ não existe). Tentando de novo em instantes...`,
+          proximaTentativaSeg: esperaSeg,
+          message: `@${username} não está ao vivo agora (ou o @ não existe). Procurando de novo em ${esperaSeg}s...`,
         });
       } else if (/sign|signature|api key|rate limit|blocked|403|captcha/i.test(msg)) {
         send(ws, {
           type: 'status',
           status: 'erro',
-          message: 'O TikTok barrou a conexão agora (limite ou assinatura). Tentando de novo em instantes...',
+          proximaTentativaSeg: esperaSeg,
+          message: `O TikTok barrou a leitura da live agora (limite temporário do servidor). Tentando de novo em ${esperaSeg}s...`,
+        });
+      } else if (/timeout/i.test(msg)) {
+        send(ws, {
+          type: 'status',
+          status: 'erro',
+          proximaTentativaSeg: esperaSeg,
+          message: `O TikTok demorou demais para responder sobre @${username}. Tentando de novo em ${esperaSeg}s...`,
         });
       } else {
         send(ws, {
           type: 'status',
           status: 'erro',
-          message: `Não consegui conectar na live de @${username}. Tentando de novo em instantes...`,
+          proximaTentativaSeg: esperaSeg,
+          message: `Não consegui reconhecer a live de @${username} agora. Tentando de novo em ${esperaSeg}s...`,
         });
       }
       scheduleReconnect(username);
     }
   }
 
+  // Espera entre tentativas de reconhecer a live: 5s, 10s, 20s, depois 30s.
+  // Teto menor que antes para reconhecer a live logo que ela abrir.
+  function esperaProximaTentativa() {
+    return Math.min(30000, 5000 * Math.pow(2, Math.min(Math.max(attempts - 1, 0), 3)));
+  }
+
   function scheduleReconnect(username) {
     if (closed) return;
-    const wait = Math.min(60000, 5000 * Math.pow(2, Math.min(attempts, 4))); // 5s, 10s, 20s, 40s, 60s
+    const wait = esperaProximaTentativa();
     log(`Nova tentativa em ${Math.round(wait / 1000)}s para @${username}.`);
     reconnectTimer = setTimeout(() => connectLive(username), wait);
   }
