@@ -1,0 +1,21 @@
+{
+  "author": "",
+  "dependencies": {
+    "https-proxy-agent": "^9.1.2",
+    "msedge-tts": "^2.1.1",
+    "tiktok-live-connector": "^2.7.0",
+    "ws": "^8.23.4"
+  },
+  "description": "Servidor do Mano Léo: escuta a live do TikTok pelo @, gera as falas do personagem e manda para o jogo em tempo real",
+  "keywords": [],
+  "license": "ISC",
+  "main": "server.js",
+  "name": "mano-leo-servidor",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "1.0.0",
+  "engines": {
+    "node": ">=18"
+  }
+}
